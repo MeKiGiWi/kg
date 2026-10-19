@@ -1,5 +1,6 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use ash::{Entry, vk};
+use glam::{Mat4, Vec3};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     ffi::{CStr, CString},
@@ -46,10 +47,15 @@ pub struct Graphics {
     imgui_renderer: Option<imgui_rs_vulkan_renderer::Renderer>,
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
+    index_buffer: vk::Buffer,
+    index_memory: vk::DeviceMemory,
+    cone_pipeline: vk::Pipeline,
+    cone_pipeline_layout: vk::PipelineLayout,
+    index_count: u32,
 }
 
 unsafe extern "system" fn debug_callback(
-    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _types: vk::DebugUtilsMessageTypeFlagsEXT,
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _user: *mut c_void,
@@ -58,11 +64,7 @@ unsafe extern "system" fn debug_callback(
         let message = unsafe { CStr::from_ptr((*data).p_message) }.to_string_lossy();
         eprintln!("Vulkan validation: {message}");
     }
-    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        vk::TRUE
-    } else {
-        vk::FALSE
-    }
+    vk::FALSE
 }
 
 impl Graphics {
@@ -271,6 +273,11 @@ impl Graphics {
             imgui_renderer: None,
             vertex_buffer: vk::Buffer::null(),
             vertex_memory: vk::DeviceMemory::null(),
+            index_buffer: vk::Buffer::null(),
+            index_memory: vk::DeviceMemory::null(),
+            cone_pipeline: vk::Pipeline::null(),
+            cone_pipeline_layout: vk::PipelineLayout::null(),
+            index_count: 0,
         };
         let size = window.inner_size();
         this.recreate(size.width, size.height)?;
@@ -415,6 +422,280 @@ impl Graphics {
         }
 
         Ok((buffer, memory))
+    }
+
+    pub fn upload_vertices(&mut self, vertices: &[[f32; 3]]) -> Result<()> {
+        if vertices.is_empty() {
+            bail!("No vertices to upload");
+        }
+
+        if self.vertex_buffer != vk::Buffer::null() {
+            bail!("Vertex buffer already exists");
+        }
+
+        let size = std::mem::size_of_val(vertices);
+
+        let (buffer, memory) =
+            self.create_host_buffer(size as vk::DeviceSize, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+
+        let mapped = match unsafe {
+            self.device.map_memory(
+                memory,
+                0,
+                size as vk::DeviceSize,
+                vk::MemoryMapFlags::empty(),
+            )
+        } {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                unsafe {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(err.into());
+            }
+        };
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(vertices.as_ptr() as *const u8, mapped as *mut u8, size);
+
+            self.device.unmap_memory(memory);
+        }
+
+        self.vertex_buffer = buffer;
+        self.vertex_memory = memory;
+
+        println!("Vertex buffer uploaded: {} bytes", size);
+
+        Ok(())
+    }
+
+    pub fn upload_indices(&mut self, indices: &[u32]) -> Result<()> {
+        if indices.is_empty() {
+            bail!("No indices to upload");
+        }
+
+        if self.index_buffer != vk::Buffer::null() {
+            bail!("Index buffer already exists");
+        }
+
+        let size = std::mem::size_of_val(indices);
+
+        let (buffer, memory) =
+            self.create_host_buffer(size as vk::DeviceSize, vk::BufferUsageFlags::INDEX_BUFFER)?;
+
+        let mapped = match unsafe {
+            self.device.map_memory(
+                memory,
+                0,
+                size as vk::DeviceSize,
+                vk::MemoryMapFlags::empty(),
+            )
+        } {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                unsafe {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(err.into());
+            }
+        };
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(indices.as_ptr() as *const u8, mapped as *mut u8, size);
+
+            self.device.unmap_memory(memory);
+        }
+
+        self.index_buffer = buffer;
+        self.index_memory = memory;
+        self.index_count = indices.len() as u32;
+        println!("Index buffer uploaded: {} bytes", size);
+
+        Ok(())
+    }
+
+    fn create_shader_module(&self, spirv: &[u8]) -> Result<vk::ShaderModule> {
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))?;
+
+        let info = vk::ShaderModuleCreateInfo::default().code(&code);
+
+        let module = unsafe { self.device.create_shader_module(&info, None) }?;
+
+        Ok(module)
+    }
+
+    fn create_cone_pipeline(&mut self) -> Result<()> {
+        let vert_code = include_bytes!("../../shaders/cone.vert.spv");
+        let frag_code = include_bytes!("../../shaders/cone.frag.spv");
+
+        let vert = self.create_shader_module(vert_code)?;
+
+        let frag = match self.create_shader_module(frag_code) {
+            Ok(module) => module,
+            Err(err) => {
+                unsafe {
+                    self.device.destroy_shader_module(vert, None);
+                }
+                return Err(err);
+            }
+        };
+
+        let result = (|| -> Result<(vk::PipelineLayout, vk::Pipeline)> {
+            let entry = CString::new("main")?;
+
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vert)
+                    .name(entry.as_c_str()),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(frag)
+                    .name(entry.as_c_str()),
+            ];
+
+            let bindings = [vk::VertexInputBindingDescription::default()
+                .binding(0)
+                .stride(12)
+                .input_rate(vk::VertexInputRate::VERTEX)];
+
+            let attributes = [vk::VertexInputAttributeDescription::default()
+                .location(0)
+                .binding(0)
+                .format(vk::Format::R32G32B32_SFLOAT)
+                .offset(0)];
+
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&bindings)
+                .vertex_attribute_descriptions(&attributes);
+
+            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+
+            let viewport = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+
+            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+
+            let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+
+            let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(true)
+                .depth_compare_op(vk::CompareOp::LESS);
+
+            let color_attachment = [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(
+                    vk::ColorComponentFlags::R
+                        | vk::ColorComponentFlags::G
+                        | vk::ColorComponentFlags::B
+                        | vk::ColorComponentFlags::A,
+                )
+                .blend_enable(false)];
+
+            let color_blending =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachment);
+
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+            let push_ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::VERTEX)
+                .offset(0)
+                .size(64)];
+
+            let layout_info =
+                vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges);
+
+            let layout = unsafe { self.device.create_pipeline_layout(&layout_info, None) }?;
+
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisampling)
+                .depth_stencil_state(&depth)
+                .color_blend_state(&color_blending)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(self.render_pass)
+                .subpass(0);
+
+            let pipeline = match unsafe {
+                self.device
+                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+            } {
+                Ok(pipelines) => pipelines[0],
+
+                Err((partial, err)) => {
+                    unsafe {
+                        for pipeline in partial {
+                            if pipeline != vk::Pipeline::null() {
+                                self.device.destroy_pipeline(pipeline, None);
+                            }
+                        }
+                        self.device.destroy_pipeline_layout(layout, None);
+                    }
+                    return Err(anyhow!("Pipeline creation failed: {err:?}"));
+                }
+            };
+
+            Ok((layout, pipeline))
+        })();
+
+        unsafe {
+            self.device.destroy_shader_module(vert, None);
+            self.device.destroy_shader_module(frag, None);
+        }
+
+        let (layout, pipeline) = result?;
+
+        self.cone_pipeline_layout = layout;
+        self.cone_pipeline = pipeline;
+
+        println!("Cone graphics pipeline: OK");
+
+        Ok(())
+    }
+
+    pub fn check_shaders(&self) -> Result<()> {
+        let vertex_code = include_bytes!("../../shaders/cone.vert.spv");
+
+        let fragment_code = include_bytes!("../../shaders/cone.frag.spv");
+
+        let vertex = self.create_shader_module(vertex_code)?;
+
+        let fragment = match self.create_shader_module(fragment_code) {
+            Ok(module) => module,
+            Err(err) => {
+                unsafe {
+                    self.device.destroy_shader_module(vertex, None);
+                }
+                return Err(err);
+            }
+        };
+
+        println!("Vertex shader: OK");
+        println!("Fragment shader: OK");
+
+        unsafe {
+            self.device.destroy_shader_module(vertex, None);
+            self.device.destroy_shader_module(fragment, None);
+        }
+
+        Ok(())
     }
 
     fn recreate(&mut self, width: u32, height: u32) -> Result<()> {
@@ -649,12 +930,23 @@ impl Graphics {
                 .context("failed to create framebuffer")?,
             );
         }
+        self.create_cone_pipeline()?;
         self.dirty = false;
         Ok(())
     }
 
     fn destroy_swapchain(&mut self) {
         unsafe {
+            if self.cone_pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.cone_pipeline, None);
+                self.cone_pipeline = vk::Pipeline::null();
+            }
+
+            if self.cone_pipeline_layout != vk::PipelineLayout::null() {
+                self.device
+                    .destroy_pipeline_layout(self.cone_pipeline_layout, None);
+                self.cone_pipeline_layout = vk::PipelineLayout::null();
+            }
             for f in self.imgui_framebuffers.drain(..) {
                 self.device.destroy_framebuffer(f, None);
             }
@@ -701,6 +993,72 @@ impl Graphics {
         self.dirty = true;
         if width > 0 && height > 0 {
             self.pending_size = Some((width, height));
+        }
+    }
+
+    fn draw_cone(&self) {
+        if self.vertex_buffer == vk::Buffer::null()
+            || self.index_buffer == vk::Buffer::null()
+            || self.index_count == 0
+        {
+            return;
+        }
+
+        let aspect = self.extent.width as f32 / self.extent.height as f32;
+
+        let model = Mat4::IDENTITY;
+
+        let view =
+            glam::camera::rh::view::look_at_mat4(Vec3::new(3.0, 1.5, 5.0), Vec3::ZERO, Vec3::Y);
+
+        let projection =
+            glam::camera::rh::proj::vulkan::perspective(60.0_f32.to_radians(), aspect, 0.1, 100.0);
+
+        let mvp = (projection * view * model).to_cols_array();
+
+        let mvp_bytes = unsafe {
+            std::slice::from_raw_parts(mvp.as_ptr() as *const u8, std::mem::size_of_val(&mvp))
+        };
+
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.extent.width as f32,
+            height: self.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: self.extent,
+        }];
+
+        let cmd = self.command_buffer;
+
+        unsafe {
+            self.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.cone_pipeline);
+
+            self.device.cmd_set_viewport(cmd, 0, &viewport);
+            self.device.cmd_set_scissor(cmd, 0, &scissor);
+
+            self.device
+                .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
+
+            self.device
+                .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
+
+            self.device.cmd_push_constants(
+                cmd,
+                self.cone_pipeline_layout,
+                vk::ShaderStageFlags::VERTEX,
+                0,
+                mvp_bytes,
+            );
+
+            self.device
+                .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
         }
     }
 
@@ -787,6 +1145,7 @@ impl Graphics {
                 vk::SubpassContents::INLINE,
             );
         }
+        self.draw_cone();
         render(FrameData {
             framebuffer: self.framebuffers[index as usize],
             command_buffer: self.command_buffer,
@@ -868,6 +1227,16 @@ impl Drop for Graphics {
         self.imgui_renderer.take();
         self.destroy_swapchain();
         unsafe {
+            if self.vertex_buffer != vk::Buffer::null() {
+                self.device.destroy_buffer(self.vertex_buffer, None);
+                self.device.free_memory(self.vertex_memory, None);
+            }
+
+            if self.index_buffer != vk::Buffer::null() {
+                self.device.destroy_buffer(self.index_buffer, None);
+                self.device.free_memory(self.index_memory, None);
+            }
+
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_semaphore(self.image_available, None);
             self.device.destroy_command_pool(self.command_pool, None);

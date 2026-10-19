@@ -26,6 +26,9 @@ fn main() -> Result<()> {
     platform.attach_window(imgui.io_mut(), &window, HiDpiMode::Default);
     let mut graphics = graphics::Graphics::new(&window, &mut imgui)?;
     let mut app = application::initialize();
+    graphics.upload_vertices(&app.vertices)?;
+    graphics.upload_indices(&app.indices)?;
+    graphics.check_shaders()?;
     let start = Instant::now();
     let mut last_frame = Instant::now();
 

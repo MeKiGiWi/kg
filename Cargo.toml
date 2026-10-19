@@ -13,4 +13,5 @@ anyhow = "1"
 imgui = "0.12"
 imgui-winit-support = "0.13"
 imgui-rs-vulkan-renderer = "1.16"
+glam = "0.34.1"
 
