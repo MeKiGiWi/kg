@@ -1,6 +1,7 @@
+use crate::application::ConeControls;
 use anyhow::{Context as _, Result, anyhow, bail};
 use ash::{Entry, vk};
-use glam::{Mat4, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     ffi::{CStr, CString},
@@ -49,9 +50,10 @@ pub struct Graphics {
     vertex_memory: vk::DeviceMemory,
     index_buffer: vk::Buffer,
     index_memory: vk::DeviceMemory,
+    index_count: u32,
+    cone_controls: ConeControls,
     cone_pipeline: vk::Pipeline,
     cone_pipeline_layout: vk::PipelineLayout,
-    index_count: u32,
 }
 
 unsafe extern "system" fn debug_callback(
@@ -275,9 +277,10 @@ impl Graphics {
             vertex_memory: vk::DeviceMemory::null(),
             index_buffer: vk::Buffer::null(),
             index_memory: vk::DeviceMemory::null(),
+            index_count: 0,
+            cone_controls: ConeControls::default(),
             cone_pipeline: vk::Pipeline::null(),
             cone_pipeline_layout: vk::PipelineLayout::null(),
-            index_count: 0,
         };
         let size = window.inner_size();
         this.recreate(size.width, size.height)?;
@@ -424,7 +427,7 @@ impl Graphics {
         Ok((buffer, memory))
     }
 
-    pub fn upload_vertices(&mut self, vertices: &[[f32; 3]]) -> Result<()> {
+    pub fn upload_vertices(&mut self, vertices: &[[f32; 6]]) -> Result<()> {
         if vertices.is_empty() {
             bail!("No vertices to upload");
         }
@@ -511,6 +514,7 @@ impl Graphics {
         self.index_buffer = buffer;
         self.index_memory = memory;
         self.index_count = indices.len() as u32;
+
         println!("Index buffer uploaded: {} bytes", size);
 
         Ok(())
@@ -558,14 +562,21 @@ impl Graphics {
 
             let bindings = [vk::VertexInputBindingDescription::default()
                 .binding(0)
-                .stride(12)
+                .stride(24)
                 .input_rate(vk::VertexInputRate::VERTEX)];
 
-            let attributes = [vk::VertexInputAttributeDescription::default()
-                .location(0)
-                .binding(0)
-                .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(0)];
+            let attributes = [
+                vk::VertexInputAttributeDescription::default()
+                    .location(0)
+                    .binding(0)
+                    .format(vk::Format::R32G32B32_SFLOAT)
+                    .offset(0),
+                vk::VertexInputAttributeDescription::default()
+                    .location(1)
+                    .binding(0)
+                    .format(vk::Format::R32G32B32_SFLOAT)
+                    .offset(12),
+            ];
 
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&bindings)
@@ -612,7 +623,7 @@ impl Graphics {
             let push_ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX)
                 .offset(0)
-                .size(64)];
+                .size(80)];
 
             let layout_info =
                 vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges);
@@ -670,7 +681,7 @@ impl Graphics {
         Ok(())
     }
 
-    pub fn check_shaders(&self) -> Result<()> {
+    pub fn _check_shaders(&self) -> Result<()> {
         let vertex_code = include_bytes!("../../shaders/cone.vert.spv");
 
         let fragment_code = include_bytes!("../../shaders/cone.frag.spv");
@@ -996,28 +1007,65 @@ impl Graphics {
         }
     }
 
+    pub fn set_cone_controls(&mut self, controls: ConeControls) {
+        self.cone_controls = controls;
+    }
+
     fn draw_cone(&self) {
         if self.vertex_buffer == vk::Buffer::null()
             || self.index_buffer == vk::Buffer::null()
+            || self.cone_pipeline == vk::Pipeline::null()
             || self.index_count == 0
         {
             return;
         }
 
+        let c = self.cone_controls;
         let aspect = self.extent.width as f32 / self.extent.height as f32;
 
-        let model = Mat4::IDENTITY;
+        let mut position = Vec3::from_array(c.position);
+        let mut rotation = Vec3::new(
+            c.rotation_deg[0].to_radians(),
+            c.rotation_deg[1].to_radians(),
+            c.rotation_deg[2].to_radians(),
+        );
+        if c.animation_enabled {
+            let t = c.animation_time;
+            position += Vec3::new(
+                c.orbit_radius * t.cos(),
+                c.wave_height * (2.0 * t).sin(),
+                c.orbit_radius * (0.7 * t).sin(),
+            );
+            rotation += Vec3::new(0.2 * (1.3 * t).sin(), t, 0.15 * t.sin());
+        }
 
+        let quat = Quat::from_euler(EulerRot::XYZ, rotation.x, rotation.y, rotation.z);
+        let model =
+            Mat4::from_scale_rotation_translation(Vec3::from_array(c.scale), quat, position);
         let view =
-            glam::camera::rh::view::look_at_mat4(Vec3::new(3.0, 1.5, 5.0), Vec3::ZERO, Vec3::Y);
+            glam::camera::rh::view::look_at_mat4(Vec3::new(3.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
+        // glam 0.34's vulkan projection already flips NDC Y and uses depth [0, 1].
+        let projection = if c.orthographic {
+            let half_height = 3.0;
+            let half_width = half_height * aspect;
+            glam::camera::rh::proj::vulkan::orthographic(
+                -half_width,
+                half_width,
+                -half_height,
+                half_height,
+                0.1,
+                100.0,
+            )
+        } else {
+            glam::camera::rh::proj::vulkan::perspective(60.0_f32.to_radians(), aspect, 0.1, 100.0)
+        };
 
-        let projection =
-            glam::camera::rh::proj::vulkan::perspective(60.0_f32.to_radians(), aspect, 0.1, 100.0);
-
-        let mvp = (projection * view * model).to_cols_array();
-
-        let mvp_bytes = unsafe {
-            std::slice::from_raw_parts(mvp.as_ptr() as *const u8, std::mem::size_of_val(&mvp))
+        // Push constants (80 bytes): mat4 MVP (64) + vec4 tint (16).
+        let mut push = [0.0_f32; 20];
+        push[..16].copy_from_slice(&(projection * view * model).to_cols_array());
+        push[16..20].copy_from_slice(&[c.tint[0], c.tint[1], c.tint[2], 1.0]);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), std::mem::size_of_val(&push))
         };
 
         let viewport = [vk::Viewport {
@@ -1028,35 +1076,28 @@ impl Graphics {
             min_depth: 0.0,
             max_depth: 1.0,
         }];
-
         let scissor = [vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: self.extent,
         }];
-
         let cmd = self.command_buffer;
 
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.cone_pipeline);
-
             self.device.cmd_set_viewport(cmd, 0, &viewport);
             self.device.cmd_set_scissor(cmd, 0, &scissor);
-
             self.device
                 .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
-
             self.device
                 .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
-
             self.device.cmd_push_constants(
                 cmd,
                 self.cone_pipeline_layout,
                 vk::ShaderStageFlags::VERTEX,
                 0,
-                mvp_bytes,
+                bytes,
             );
-
             self.device
                 .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
         }
@@ -1231,12 +1272,10 @@ impl Drop for Graphics {
                 self.device.destroy_buffer(self.vertex_buffer, None);
                 self.device.free_memory(self.vertex_memory, None);
             }
-
             if self.index_buffer != vk::Buffer::null() {
                 self.device.destroy_buffer(self.index_buffer, None);
                 self.device.free_memory(self.index_memory, None);
             }
-
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_semaphore(self.image_available, None);
             self.device.destroy_command_pool(self.command_pool, None);

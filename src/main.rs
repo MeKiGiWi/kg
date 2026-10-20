@@ -8,15 +8,16 @@ use std::time::Instant;
 use winit::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::EventLoop,
+    event_loop::{ControlFlow, EventLoop},
     window::Window,
 };
 
 #[allow(deprecated)]
 fn main() -> Result<()> {
     let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
     let attrs = Window::default_attributes()
-        .with_title("Vulkan Starter App")
+        .with_title("Lab 1 - Cone (Vulkan)")
         .with_inner_size(LogicalSize::new(1280.0, 720.0));
     let window = event_loop.create_window(attrs)?;
 
@@ -28,7 +29,6 @@ fn main() -> Result<()> {
     let mut app = application::initialize();
     graphics.upload_vertices(&app.vertices)?;
     graphics.upload_indices(&app.indices)?;
-    graphics.check_shaders()?;
     let start = Instant::now();
     let mut last_frame = Instant::now();
 
@@ -57,6 +57,7 @@ fn main() -> Result<()> {
                 }
                 let ui = imgui.new_frame();
                 application::update(ui, start.elapsed().as_secs_f64(), &mut app);
+                graphics.set_cone_controls(app.controls);
                 platform.prepare_render(ui, &window);
                 let draw_data = imgui.render();
                 if let Err(error) = graphics.draw(draw_data, application::render) {
