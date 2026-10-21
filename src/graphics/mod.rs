@@ -54,6 +54,11 @@ pub struct Graphics {
     cone_controls: ConeControls,
     cone_pipeline: vk::Pipeline,
     cone_pipeline_layout: vk::PipelineLayout,
+    object_set_layout: vk::DescriptorSetLayout,
+    object_descriptor_pool: vk::DescriptorPool,
+    object_descriptor_sets: [vk::DescriptorSet; 2],
+    object_uniform_buffers: [vk::Buffer; 2],
+    object_uniform_memories: [vk::DeviceMemory; 2],
 }
 
 unsafe extern "system" fn debug_callback(
@@ -281,7 +286,13 @@ impl Graphics {
             cone_controls: ConeControls::default(),
             cone_pipeline: vk::Pipeline::null(),
             cone_pipeline_layout: vk::PipelineLayout::null(),
+            object_set_layout: vk::DescriptorSetLayout::null(),
+            object_descriptor_pool: vk::DescriptorPool::null(),
+            object_descriptor_sets: [vk::DescriptorSet::null(); 2],
+            object_uniform_buffers: [vk::Buffer::null(); 2],
+            object_uniform_memories: [vk::DeviceMemory::null(); 2],
         };
+        this.create_object_descriptors()?;
         let size = window.inner_size();
         this.recreate(size.width, size.height)?;
         this.create_imgui(imgui)?;
@@ -520,6 +531,89 @@ impl Graphics {
         Ok(())
     }
 
+    fn create_object_descriptors(&mut self) -> Result<()> {
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX)];
+
+        self.object_set_layout = unsafe {
+            self.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?
+        };
+
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(2)];
+
+        self.object_descriptor_pool = unsafe {
+            self.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .pool_sizes(&pool_sizes)
+                    .max_sets(2),
+                None,
+            )?
+        };
+
+        let layouts = [self.object_set_layout; 2];
+
+        let sets = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.object_descriptor_pool)
+                    .set_layouts(&layouts),
+            )?
+        };
+
+        self.object_descriptor_sets.copy_from_slice(&sets);
+
+        let colors = [[1.0_f32, 0.55, 0.55, 1.0], [0.45_f32, 0.75, 1.0, 1.0]];
+
+        for (i, color) in colors.iter().enumerate() {
+            let size = std::mem::size_of_val(color);
+
+            let (buffer, memory) = self
+                .create_host_buffer(size as vk::DeviceSize, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+
+            self.object_uniform_buffers[i] = buffer;
+            self.object_uniform_memories[i] = memory;
+
+            let ptr = unsafe {
+                self.device.map_memory(
+                    memory,
+                    0,
+                    size as vk::DeviceSize,
+                    vk::MemoryMapFlags::empty(),
+                )?
+            };
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(color.as_ptr().cast::<u8>(), ptr.cast::<u8>(), size);
+                self.device.unmap_memory(memory);
+            }
+
+            let infos = [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(size as vk::DeviceSize)];
+
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(self.object_descriptor_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&infos)];
+
+            unsafe {
+                self.device.update_descriptor_sets(&writes, &[]);
+            }
+        }
+
+        Ok(())
+    }
+
     fn create_shader_module(&self, spirv: &[u8]) -> Result<vk::ShaderModule> {
         let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))?;
 
@@ -625,9 +719,11 @@ impl Graphics {
                 .offset(0)
                 .size(80)];
 
-            let layout_info =
-                vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges);
+            let descriptor_layouts = [self.object_set_layout];
 
+            let layout_info = vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&descriptor_layouts)
+                .push_constant_ranges(&push_ranges);
             let layout = unsafe { self.device.create_pipeline_layout(&layout_info, None) }?;
 
             let info = vk::GraphicsPipelineCreateInfo::default()
@@ -1040,8 +1136,6 @@ impl Graphics {
         }
 
         let quat = Quat::from_euler(EulerRot::XYZ, rotation.x, rotation.y, rotation.z);
-        let model =
-            Mat4::from_scale_rotation_translation(Vec3::from_array(c.scale), quat, position);
         let view =
             glam::camera::rh::view::look_at_mat4(Vec3::new(3.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
         // glam 0.34's vulkan projection already flips NDC Y and uses depth [0, 1].
@@ -1058,14 +1152,6 @@ impl Graphics {
             )
         } else {
             glam::camera::rh::proj::vulkan::perspective(60.0_f32.to_radians(), aspect, 0.1, 100.0)
-        };
-
-        // Push constants (80 bytes): mat4 MVP (64) + vec4 tint (16).
-        let mut push = [0.0_f32; 20];
-        push[..16].copy_from_slice(&(projection * view * model).to_cols_array());
-        push[16..20].copy_from_slice(&[c.tint[0], c.tint[1], c.tint[2], 1.0]);
-        let bytes = unsafe {
-            std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), std::mem::size_of_val(&push))
         };
 
         let viewport = [vk::Viewport {
@@ -1091,15 +1177,45 @@ impl Graphics {
                 .cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer], &[0]);
             self.device
                 .cmd_bind_index_buffer(cmd, self.index_buffer, 0, vk::IndexType::UINT32);
-            self.device.cmd_push_constants(
-                cmd,
-                self.cone_pipeline_layout,
-                vk::ShaderStageFlags::VERTEX,
-                0,
-                bytes,
-            );
-            self.device
-                .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+
+            for (i, offset_x) in [-1.35_f32, 2.00_f32].iter().enumerate() {
+                let cone_position = position + Vec3::new(*offset_x, 0.0, 0.0);
+
+                let model = Mat4::from_scale_rotation_translation(
+                    Vec3::from_array(c.scale),
+                    quat,
+                    cone_position,
+                );
+
+                let mut push = [0.0_f32; 20];
+                push[..16].copy_from_slice(&(projection * view * model).to_cols_array());
+                push[16..20].copy_from_slice(&[c.tint[0], c.tint[1], c.tint[2], 1.0]);
+
+                let bytes = std::slice::from_raw_parts(
+                    push.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&push),
+                );
+
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.cone_pipeline_layout,
+                    0,
+                    &[self.object_descriptor_sets[i]],
+                    &[],
+                );
+
+                self.device.cmd_push_constants(
+                    cmd,
+                    self.cone_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytes,
+                );
+
+                self.device
+                    .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+            }
         }
     }
 
@@ -1275,6 +1391,27 @@ impl Drop for Graphics {
             if self.index_buffer != vk::Buffer::null() {
                 self.device.destroy_buffer(self.index_buffer, None);
                 self.device.free_memory(self.index_memory, None);
+            }
+            if self.object_descriptor_pool != vk::DescriptorPool::null() {
+                self.device
+                    .destroy_descriptor_pool(self.object_descriptor_pool, None);
+            }
+
+            for i in 0..2 {
+                if self.object_uniform_buffers[i] != vk::Buffer::null() {
+                    self.device
+                        .destroy_buffer(self.object_uniform_buffers[i], None);
+                }
+
+                if self.object_uniform_memories[i] != vk::DeviceMemory::null() {
+                    self.device
+                        .free_memory(self.object_uniform_memories[i], None);
+                }
+            }
+
+            if self.object_set_layout != vk::DescriptorSetLayout::null() {
+                self.device
+                    .destroy_descriptor_set_layout(self.object_set_layout, None);
             }
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_semaphore(self.image_available, None);

@@ -153,5 +153,12 @@ pub fn build_cone(segments: usize) -> (Vec<[f32; 6]>, Vec<u32>) {
         indices.extend_from_slice(&[center, current, next]);
     }
 
-    (vertices, indices)
+    let expanded_vertices: Vec<[f32; 6]> = indices
+        .iter()
+        .map(|&index| vertices[index as usize])
+        .collect();
+
+    let expanded_indices: Vec<u32> = (0..expanded_vertices.len() as u32).collect();
+
+    (expanded_vertices, expanded_indices)
 }
