@@ -58,6 +58,7 @@ fn main() -> Result<()> {
                 let ui = imgui.new_frame();
                 application::update(ui, start.elapsed().as_secs_f64(), &mut app);
                 graphics.set_cone_controls(app.controls);
+                graphics.set_camera(app.camera);
                 platform.prepare_render(ui, &window);
                 let draw_data = imgui.render();
                 if let Err(error) = graphics.draw(draw_data, application::render) {

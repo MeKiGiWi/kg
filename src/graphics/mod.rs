@@ -8,6 +8,8 @@ use std::{
     os::raw::c_void,
 };
 use winit::window::Window;
+pub mod camera;
+use camera::Camera;
 
 pub struct FrameData {
     pub framebuffer: vk::Framebuffer,
@@ -52,6 +54,7 @@ pub struct Graphics {
     index_memory: vk::DeviceMemory,
     index_count: u32,
     cone_controls: ConeControls,
+    camera: Camera,
     cone_pipeline: vk::Pipeline,
     cone_pipeline_layout: vk::PipelineLayout,
     object_set_layout: vk::DescriptorSetLayout,
@@ -284,6 +287,7 @@ impl Graphics {
             index_memory: vk::DeviceMemory::null(),
             index_count: 0,
             cone_controls: ConeControls::default(),
+            camera: Camera::default(),
             cone_pipeline: vk::Pipeline::null(),
             cone_pipeline_layout: vk::PipelineLayout::null(),
             object_set_layout: vk::DescriptorSetLayout::null(),
@@ -1107,6 +1111,10 @@ impl Graphics {
         self.cone_controls = controls;
     }
 
+    pub fn set_camera(&mut self, camera: Camera) {
+        self.camera = camera;
+    }
+
     fn draw_cone(&self) {
         if self.vertex_buffer == vk::Buffer::null()
             || self.index_buffer == vk::Buffer::null()
@@ -1136,23 +1144,8 @@ impl Graphics {
         }
 
         let quat = Quat::from_euler(EulerRot::XYZ, rotation.x, rotation.y, rotation.z);
-        let view =
-            glam::camera::rh::view::look_at_mat4(Vec3::new(3.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
-        // glam 0.34's vulkan projection already flips NDC Y and uses depth [0, 1].
-        let projection = if c.orthographic {
-            let half_height = 3.0;
-            let half_width = half_height * aspect;
-            glam::camera::rh::proj::vulkan::orthographic(
-                -half_width,
-                half_width,
-                -half_height,
-                half_height,
-                0.1,
-                100.0,
-            )
-        } else {
-            glam::camera::rh::proj::vulkan::perspective(60.0_f32.to_radians(), aspect, 0.1, 100.0)
-        };
+        let view = self.camera.view_matrix();
+        let projection = self.camera.projection_matrix(aspect, c.orthographic);
 
         let viewport = [vk::Viewport {
             x: 0.0,

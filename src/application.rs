@@ -1,3 +1,5 @@
+use crate::graphics::camera::Camera;
+
 #[derive(Clone, Copy)]
 pub struct ConeControls {
     pub orthographic: bool,
@@ -35,6 +37,7 @@ pub struct AppState {
     pub vertices: Vec<[f32; 6]>,
     pub indices: Vec<u32>,
     pub controls: ConeControls,
+    pub camera: Camera,
     last_elapsed: f64,
 }
 
@@ -47,6 +50,7 @@ pub fn initialize() -> AppState {
         vertices,
         indices,
         controls: ConeControls::default(),
+        camera: Camera::default(),
         last_elapsed: 0.0,
     }
 }
@@ -113,6 +117,7 @@ pub fn update(ui: &imgui::Ui, elapsed: f64, app: &mut AppState) {
             ui.text("4-5. Color tint x procedural vertex colors");
             ui.color_edit3("Cone tint", &mut controls.tint);
             ui.text("Vertex colors depend on local x, y, z.");
+            app.camera.ui(ui);
         });
 }
 
