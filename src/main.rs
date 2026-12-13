@@ -1,5 +1,6 @@
 mod application;
 mod graphics;
+mod lighting;
 
 use anyhow::Result;
 use imgui::Context as ImguiContext;
@@ -17,7 +18,7 @@ fn main() -> Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let attrs = Window::default_attributes()
-        .with_title("Lab 1 - Cone (Vulkan)")
+        .with_title("Lab 2 - Lighting (Vulkan)")
         .with_inner_size(LogicalSize::new(1280.0, 720.0));
     let window = event_loop.create_window(attrs)?;
 
@@ -59,6 +60,7 @@ fn main() -> Result<()> {
                 application::update(ui, start.elapsed().as_secs_f64(), &mut app);
                 graphics.set_cone_controls(app.controls);
                 graphics.set_camera(app.camera);
+                graphics.set_lighting(&app.lighting, app.materials);
                 platform.prepare_render(ui, &window);
                 let draw_data = imgui.render();
                 if let Err(error) = graphics.draw(draw_data, application::render) {
